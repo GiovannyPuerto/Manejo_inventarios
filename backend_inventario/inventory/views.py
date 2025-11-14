@@ -10,7 +10,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 from django.db import transaction
 from django.utils import timezone
-from django.db.models import Sum, F, Q, Case, When, DecimalField, Value, Subquery, OuterRef
+from django.db.models import Sum, F, Q, Case, When, DecimalField, Value, Subquery, OuterRef, Exists
 from django.db.models.functions import Coalesce, TruncMonth
 
 from .models import ImportBatch, Product, InventoryRecord
@@ -69,19 +69,6 @@ def update_inventory(request, inventory_name='default'):
                 {'ok': False, 'error': 'Debe proporcionar un archivo (base para inicialización o actualización)'},
                 status=400
             )
-        # if not re.match(r'^[a-z0-9_-]+$', inventory_name):
-        #     return JsonResponse(
-        #         {'ok': False, 'error': 'Nombre de inventario no válido. Solo se permiten letras, números, guiones y guiones bajos.'}, 
-        #         status=400
-        #     )
-
-        # Verifiicameos que el formato del archivo sea .xlsx
-        # if not (base_file.name.endswith('.xlsx') and update_file.name.endswith('.xlsx')):
-        #     return JsonResponse(
-        #         {'ok': False, 'error': 'Ambos archivos deben ser de tipo .xlsx'}, 
-        #         status=400
-        #     )
-
         # Leemos el contenido del archivo
         try:
             # contenido_base is already read above if base_file exists
@@ -540,14 +527,18 @@ def get_product_analysis(request):
 
         # ANOTAMOS LOS CAMPOS NECESARIOS
         products = products_query.annotate(
-            # OBTENER LA ÚLTIMA CANTIDAD DEL ARCHIVO DE ACTUALIZACIÓN
-            final_quantity=Subquery(
-                InventoryRecord.objects.filter(
-                    product=OuterRef('pk')
-                ).order_by('-date', '-id').values('final_quantity')[:1],  # Ordenamos por fecha e id para consistencia
-                output_field=DecimalField()
+            # CALCULAR STOCK ACTUAL: SALDO INICIAL + SUMA DE TODOS LOS MOVIMIENTOS (ENTRADAS - SALIDAS)
+            current_stock=F('initial_balance') + Coalesce(
+                Subquery(
+                    InventoryRecord.objects.filter(
+                        product=OuterRef('pk')
+                    ).values('product').annotate(
+                        total_quantity=Sum('quantity')
+                    ).values('total_quantity')[:1],
+                    output_field=DecimalField()
+                ),
+                Decimal('0')
             ),
-
             # OBTENER EL ÚLTIMO COSTO UNITARIO
             latest_unit_cost=Subquery(
                 InventoryRecord.objects.filter(
@@ -556,92 +547,91 @@ def get_product_analysis(request):
                 output_field=DecimalField()
             )
         ).annotate(
-            # SE CALCULA EL SALDO FINAL USANDO LA ÚLTIMA CANTIDAD DEL ARCHIVO DE ACTUALIZACIÓN
-            final_balance=Case(
-                When(final_quantity__isnull=False, then=F('final_quantity')),
-                default=F('initial_balance'),
-                output_field=DecimalField()
-            ),
-
+            # COSTO PROMEDIO: ÚLTIMO COSTO O COSTO INICIAL
             avg_cost=Case(
                 When(latest_unit_cost__isnull=False, then=F('latest_unit_cost')),
                 default=F('initial_unit_cost'),
                 output_field=DecimalField()
             )
         ).filter(
-            # INCLUIMOS SOLO PRODUCTOS CON MOVIMIENTOS EN EL ARCHIVO DE ACTUALIZACIÓN
-            final_quantity__isnull=False
+            # INCLUIMOS SOLO PRODUCTOS CON STOCK ACTUAL > 0
+            Q(current_stock__gt=0)
         )
     except Exception as e:
         logger.error(f"Error in product analysis query: {str(e)}", exc_info=True)
         # Return empty list if query fails
-        products = []
+        return JsonResponse([], safe=False)
 
     analysis_data = []
     current_year = datetime.now().year
 
     for p in products:
-        # --- ANALISIS DE ROTACION ---
-        # BALANCE DESDE INICIO DE AÑO
-        balance_pre_year = p.initial_balance + Coalesce(
-            InventoryRecord.objects.filter(product=p, date__year__lt=current_year).aggregate(s=Sum('quantity'))['s'],
-            Decimal('0')
-        )
+        try:
+            # --- ANALISIS DE ROTACION ---
+            # BALANCE DESDE INICIO DE AÑO
+            balance_pre_year = p.initial_balance + Coalesce(
+                InventoryRecord.objects.filter(product=p, date__year__lt=current_year).aggregate(s=Sum('quantity'))['s'],
+                Decimal('0')
+            )
 
-        # MOVIMIENTOS MENSUALES DEL AÑO ACTUAL - limit query for performance
-        monthly_movements = InventoryRecord.objects.filter(
-            product=p, date__year=current_year
-        ).annotate(
-            month=TruncMonth('date')
-        ).values('month').annotate(
+            # MOVIMIENTOS MENSUALES DEL AÑO ACTUAL - limit query for performance
+            monthly_movements = InventoryRecord.objects.filter(
+                product=p, date__year=current_year
+            ).annotate(
+                month=TruncMonth('date')
+            ).values('month').annotate(
 
-            monthly_total=Sum('quantity')
-        ).order_by('month')
+                monthly_total=Sum('quantity')
+            ).order_by('month')
 
-        movements_by_month = {m['month'].month: m['monthly_total'] for m in monthly_movements}
+            movements_by_month = {m['month'].month: m['monthly_total'] for m in monthly_movements}
 
-        # CALCULAR FIN DE MES PARA CADA MES
-        monthly_balances = []
-        running_balance = balance_pre_year
-        for i in range(1, 13):
-            running_balance += movements_by_month.get(i, Decimal('0'))
-            monthly_balances.append(running_balance)
+            # CALCULAR FIN DE MES PARA CADA MES
+            monthly_balances = []
+            running_balance = balance_pre_year
+            for i in range(1, 13):
+                running_balance += movements_by_month.get(i, Decimal('0'))
+                monthly_balances.append(running_balance)
 
-        # ROTACION Y ESTANCAMIENTO
-        all_zero_balance = all(b == Decimal('0') for b in monthly_balances)
-        unique_balances_all_year = set(monthly_balances)
-        is_stagnant_all_year = len(unique_balances_all_year) == 1 and monthly_balances[0] > 0
+            # ROTACION Y ESTANCAMIENTO
+            all_zero_balance = all(b == Decimal('0') for b in monthly_balances)
+            unique_balances_all_year = set(monthly_balances)
+            is_stagnant_all_year = len(unique_balances_all_year) == 1 and monthly_balances[0] > 0
 
-        rotation = 'Activo'
-        if is_stagnant_all_year:
-            rotation = 'Obsoleto'
-        elif any(monthly_balances[i] != monthly_balances[i+1] for i in range(len(monthly_balances)-1)) or all_zero_balance:
             rotation = 'Activo'
-        elif len(monthly_balances) >= 3:
-            last_3_balances = set(monthly_balances[-3:])
-            if len(last_3_balances) == 1 and monthly_balances[-1] > 0:
-                rotation = 'Estancado'
+            if is_stagnant_all_year:
+                rotation = 'Obsoleto'
+            elif any(monthly_balances[i] != monthly_balances[i+1] for i in range(len(monthly_balances)-1)) or all_zero_balance:
+                rotation = 'Activo'
+            elif len(monthly_balances) >= 3:
+                last_3_balances = set(monthly_balances[-3:])
+                if len(last_3_balances) == 1 and monthly_balances[-1] > 0:
+                    rotation = 'Estancado'
 
-        # ALTA ROTACION: "Sí" si ha teni    do cambios en al menos 2 meses consecutivos
-        consecutive_changes = 0
-        for i in range(len(monthly_balances) - 1):
-            if monthly_balances[i] != monthly_balances[i+1]:
-                consecutive_changes += 1
+            # ALTA ROTACION: "Sí" si ha tenido cambios en al menos 2 meses consecutivos
+            consecutive_changes = 0
+            for i in range(len(monthly_balances) - 1):
+                if monthly_balances[i] != monthly_balances[i+1]:
+                    consecutive_changes += 1
 
-        high_rotation = 'Sí' if consecutive_changes >= 2 else 'No'
-        
-        analysis_data.append({
-            'codigo': p.code,
-            'nombre_producto': p.description,
-            'grupo': p.group,
-            'cantidad_saldo_actual': float(p.final_balance),
-            'valor_saldo_actual': float(p.final_balance * p.avg_cost),
-            'costo_unitario': float(p.avg_cost),
-            'estancado': 'Sí' if is_stagnant_all_year else 'No',
-            'rotacion': rotation,
-            'alta_rotacion': high_rotation,
-            'almacen': '',  # Add empty almacen field for frontend compatibility
-        })
+            high_rotation = 'Sí' if consecutive_changes >= 2 else 'No'
+
+            analysis_data.append({
+                'codigo': p.code,
+                'nombre_producto': p.description,
+                'grupo': p.group,
+                'cantidad_saldo_actual': float(p.current_stock),
+                'valor_saldo_actual': float(p.current_stock * p.avg_cost),
+                'costo_unitario': float(p.avg_cost),
+                'estancado': 'Sí' if is_stagnant_all_year else 'No',
+                'rotacion': rotation,
+                'alta_rotacion': high_rotation,
+                'almacen': '',  # Add empty almacen field for frontend compatibility
+            })
+        except Exception as e:
+            logger.error(f"Error processing product {p.code}: {str(e)}", exc_info=True)
+            # Skip this product and continue with others
+            continue
 
     return JsonResponse(analysis_data, safe=False)
 
@@ -683,49 +673,54 @@ def get_records(request):
     date_from = request.GET.get('date_from', '')
     date_to = request.GET.get('date_to', '')
 
-    records_query = InventoryRecord.objects.filter(product__inventory_name=inventory_name).select_related('product', 'batch')
+    try:
+        records_query = InventoryRecord.objects.filter(product__inventory_name=inventory_name).select_related('product', 'batch')
 
-    # Aplicar filtros
-    if warehouse_filter:
-        records_query = records_query.filter(warehouse__icontains=warehouse_filter)
-    if category_filter:
-        records_query = records_query.filter(category__icontains=category_filter)
-    if date_from:
-        records_query = records_query.filter(date__gte=date_from)
-    if date_to:
-        records_query = records_query.filter(date__lte=date_to)
+        # Aplicar filtros
+        if warehouse_filter:
+            records_query = records_query.filter(warehouse__icontains=warehouse_filter)
+        if category_filter:
+            records_query = records_query.filter(category__icontains=category_filter)
+        if date_from:
+            records_query = records_query.filter(date__gte=date_from)
+        if date_to:
+            records_query = records_query.filter(date__lte=date_to)
 
-    # Limit records for performance - return only recent 1000 records
-    records = records_query.order_by('-date')[:1000]
-    records_data = [{
-        'id': r.id,
-        'product_code': r.product.code,
-        'product_description': r.product.description,
-        'warehouse': r.warehouse,
-        'date': r.date.isoformat(),
-        'document_type': r.document_type,
-        'document_number': r.document_number,
-        'quantity': float(r.quantity),
-        'unit_cost': float(r.unit_cost),
-        'total': float(r.total),
-        'category': r.category,
-        'batch_id': r.batch.id,
-    } for r in records]
+        # Limit records for performance - return only recent 1000 records
+        records = records_query.order_by('-date')[:1000]
+        records_data = [{
+            'id': r.id,
+            'product_code': r.product.code,
+            'product_description': r.product.description,
+            'warehouse': r.warehouse,
+            'date': r.date.isoformat(),
+            'document_type': r.document_type,
+            'document_number': r.document_number,
+            'quantity': float(r.quantity),
+            'unit_cost': float(r.unit_cost),
+            'total': float(r.total),
+            'category': r.category,
+            'batch_id': r.batch.id,
+        } for r in records]
 
-    # Agregar campos adicionales para compatibilidad con el frontend
-    for record in records_data:
-        record.update({
-            'item': record['product_code'],
-            'desc_item': record['product_description'],
-            'localizacion': record['warehouse'],
-            'categoria': record['category'],
-            'documento': f"{record['document_type'] or ''}{record['document_number'] or ''}",
-            'entradas': record['quantity'] if record['quantity'] > 0 else 0,
-            'salidas': abs(record['quantity']) if record['quantity'] < 0 else 0,
-            'unitario': record['unit_cost'],
-        })
+        # Agregar campos adicionales para compatibilidad con el frontend
+        for record in records_data:
+            record.update({
+                'item': record['product_code'],
+                'desc_item': record['product_description'],
+                'localizacion': record['warehouse'],
+                'categoria': record['category'],
+                'documento': f"{record['document_type'] or ''}{record['document_number'] or ''}",
+                'entradas': record['quantity'] if record['quantity'] > 0 else 0,
+                'salidas': abs(record['quantity']) if record['quantity'] < 0 else 0,
+                'unitario': record['unit_cost'],
+            })
 
-    return JsonResponse(records_data, safe=False)
+        return JsonResponse(records_data, safe=False)
+    except Exception as e:
+        logger.error(f"Error in records query: {str(e)}", exc_info=True)
+        # Return empty list if query fails
+        return JsonResponse([], safe=False)
 
 @require_http_methods(["GET"])
 def get_product_history(request, product_code, inventory_name='default'):
@@ -756,72 +751,87 @@ def create_inventory(request):
 @require_http_methods(["GET"])
 def get_summary(request):
     inventory_name = request.GET.get('inventory_name', 'default')
-    
-    total_products = Product.objects.filter(inventory_name=inventory_name).count()
-    total_records = InventoryRecord.objects.filter(product__inventory_name=inventory_name).count()
 
-    # Usa annotate para obtener estadísticas por categoría y almacén
-    category_stats = Product.objects.filter(inventory_name=inventory_name).values('group').annotate(
-        count=Sum(1)
-    ).order_by('-count').filter(group__isnull=False)
+    try:
+        total_products = Product.objects.filter(inventory_name=inventory_name).count()
+        total_records = InventoryRecord.objects.filter(product__inventory_name=inventory_name).count()
 
-    warehouse_stats = InventoryRecord.objects.filter(product__inventory_name=inventory_name).values('warehouse').annotate(
-        count=Sum(1)
-    ).order_by('-count').filter(warehouse__isnull=False)
+        # Usa annotate para obtener estadísticas por categoría y almacén
+        category_stats = Product.objects.filter(inventory_name=inventory_name).values('group').annotate(
+            count=Sum(1)
+        ).order_by('-count').filter(group__isnull=False)
 
-    # Calcula el valor total del inventario usando el último costo unitario por producto
-    products_with_value = Product.objects.filter(inventory_name=inventory_name).annotate(
-        # OBTENER LA ÚLTIMA CANTIDAD DEL ARCHIVO DE ACTUALIZACIÓN
-        final_quantity=Subquery(
-            InventoryRecord.objects.filter(
-                product=OuterRef('pk')
-            ).order_by('-date', '-id').values('final_quantity')[:1],  # Ordenamos por fecha e id para consistencia
-            output_field=DecimalField()
-        ),
-        # OBTENER EL ÚLTIMO COSTO UNITARIO
-        latest_unit_cost=Subquery(
-            InventoryRecord.objects.filter(
-                product=OuterRef('pk')
-            ).order_by('-date', '-id').values('unit_cost')[:1],
-            output_field=DecimalField()
+        warehouse_stats = InventoryRecord.objects.filter(product__inventory_name=inventory_name).values('warehouse').annotate(
+            count=Sum(1)
+        ).order_by('-count').filter(warehouse__isnull=False)
+
+        # Calcula el valor total del inventario usando el último costo unitario por producto
+        products_with_value = Product.objects.filter(inventory_name=inventory_name).annotate(
+            # OBTENER LA ÚLTIMA CANTIDAD DEL ARCHIVO DE ACTUALIZACIÓN
+            final_quantity=Subquery(
+                InventoryRecord.objects.filter(
+                    product=OuterRef('pk')
+                ).order_by('-date', '-id').values('final_quantity')[:1],  # Ordenamos por fecha e id para consistencia
+                output_field=DecimalField()
+            ),
+            # OBTENER EL ÚLTIMO COSTO UNITARIO
+            latest_unit_cost=Subquery(
+                InventoryRecord.objects.filter(
+                    product=OuterRef('pk')
+                ).order_by('-date', '-id').values('unit_cost')[:1],
+                output_field=DecimalField()
+            )
+        ).annotate(
+            # SE CALCULA EL SALDO FINAL USANDO LA ÚLTIMA CANTIDAD DEL ARCHIVO DE ACTUALIZACIÓN
+            final_balance=Case(
+                When(final_quantity__isnull=False, then=F('final_quantity')),
+                default=F('initial_balance'),
+                output_field=DecimalField()
+            ),
+            # COSTO PROMEDIO: ÚLTIMO COSTO O COSTO INICIAL
+            avg_cost=Case(
+                When(latest_unit_cost__isnull=False, then=F('latest_unit_cost')),
+                default=F('initial_unit_cost'),
+                output_field=DecimalField()
+            )
+        ).filter(
+            # INCLUIMOS SOLO PRODUCTOS CON SALDO FINAL > 0 O SALDO INICIAL > 0
+            Q(final_quantity__gt=0) | Q(initial_balance__gt=0)
         )
-    ).annotate(
-        # SE CALCULA EL SALDO FINAL USANDO LA ÚLTIMA CANTIDAD DEL ARCHIVO DE ACTUALIZACIÓN
-        final_balance=Case(
-            When(final_quantity__isnull=False, then=F('final_quantity')),
-            default=F('initial_balance'),
-            output_field=DecimalField()
-        ),
-        # COSTO PROMEDIO: ÚLTIMO COSTO O COSTO INICIAL
-        avg_cost=Case(
-            When(latest_unit_cost__isnull=False, then=F('latest_unit_cost')),
-            default=F('initial_unit_cost'),
-            output_field=DecimalField()
+        total_inventory_value = products_with_value.aggregate(
+            total_value=Sum(F('final_balance') * F('avg_cost'))
+        )['total_value'] or Decimal('0')
+
+        movement_stats = InventoryRecord.objects.filter(product__inventory_name=inventory_name).aggregate(
+            total_entradas=Coalesce(Sum('quantity', filter=Q(quantity__gt=0)), Decimal('0')),
+            total_salidas=Coalesce(Sum('quantity', filter=Q(quantity__lt=0)), Decimal('0')),
         )
-    ).filter(
-        # INCLUIMOS SOLO PRODUCTOS CON SALDO FINAL > 0 O SALDO INICIAL > 0
-        Q(final_quantity__gt=0) | Q(initial_balance__gt=0)
-    )
-    total_inventory_value = products_with_value.aggregate(
-        total_value=Sum(F('final_balance') * F('avg_cost'))
-    )['total_value'] or Decimal('0')
 
-    movement_stats = InventoryRecord.objects.filter(product__inventory_name=inventory_name).aggregate(
-        total_entradas=Coalesce(Sum('quantity', filter=Q(quantity__gt=0)), Decimal('0')),
-        total_salidas=Coalesce(Sum('quantity', filter=Q(quantity__lt=0)), Decimal('0')),
-    )
-
-    return JsonResponse({
-        'total_productos': total_products,
-        'total_registros': total_records,
-        'valor_total_inventario': float(total_inventory_value),
-        'estadisticas_categoria': list(category_stats),
-        'estadisticas_almacen': list(warehouse_stats),
-        'estadisticas_movimientos': {
-            'entradas': float(movement_stats['total_entradas']),
-            'salidas': abs(float(movement_stats['total_salidas'])),
-        }
-    })
+        return JsonResponse({
+            'total_productos': total_products,
+            'total_registros': total_records,
+            'valor_total_inventario': float(total_inventory_value),
+            'estadisticas_categoria': list(category_stats),
+            'estadisticas_almacen': list(warehouse_stats),
+            'estadisticas_movimientos': {
+                'entradas': float(movement_stats['total_entradas']),
+                'salidas': abs(float(movement_stats['total_salidas'])),
+            }
+        })
+    except Exception as e:
+        logger.error(f"Error in summary query: {str(e)}", exc_info=True)
+        # Return default values if query fails
+        return JsonResponse({
+            'total_productos': 0,
+            'total_registros': 0,
+            'valor_total_inventario': 0.0,
+            'estadisticas_categoria': [],
+            'estadisticas_almacen': [],
+            'estadisticas_movimientos': {
+                'entradas': 0.0,
+                'salidas': 0.0,
+            }
+        })
 
 
 @require_http_methods(["GET"])
@@ -886,23 +896,36 @@ def upload_base_file(request, inventory_name='default'):
             #     )
 
             # Read the Excel file with specific column mapping
-            base_df = pd.read_excel(
-                io.BytesIO(base_content),
-                header=0,  # Row 1 contains headers
-                usecols='A:J',  # Columns A to J (0-9)
-                names=['fecha_corte', 'mes', 'almacen', 'grupo', 'codigo', 'descripcion', 'cantidad', 'unidad_medida', 'costo_unitario', 'valor_total'],
-                dtype={
-                    'fecha_corte': str, 'mes': str, 'almacen': str, 'grupo': str,
-                    'codigo': str, 'descripcion': str, 'cantidad': float,
-                    'unidad_medida': str, 'costo_unitario': float, 'valor_total': float
-                }
-            )
+            # Support both .xlsx and .xls formats
+            if base_file.name.endswith('.xls'):
+                base_df = pd.read_excel(
+                    io.BytesIO(base_content),
+                    engine='xlrd',
+                    header=0,  # Row 1 contains headers
+                    usecols='A:J',  # Columns A to J (0-9)
+                    names=['fecha_corte', 'mes', 'almacen', 'grupo', 'codigo', 'descripcion', 'cantidad', 'unidad_medida', 'costo_unitario', 'valor_total'],
+                    dtype={
+                        'fecha_corte': str, 'mes': str, 'almacen': str, 'grupo': str,
+                        'codigo': str, 'descripcion': str, 'cantidad': float,
+                        'unidad_medida': str, 'costo_unitario': float, 'valor_total': float
+                    }
+                )
+            else:
+                base_df = pd.read_excel(
+                    io.BytesIO(base_content),
+                    header=0,  # Row 1 contains headers
+                    usecols='A:J',  # Columns A to J (0-9)
+                    names=['fecha_corte', 'mes', 'almacen', 'grupo', 'codigo', 'descripcion', 'cantidad', 'unidad_medida', 'costo_unitario', 'valor_total'],
+                    dtype={
+                        'fecha_corte': str, 'mes': str, 'almacen': str, 'grupo': str,
+                        'codigo': str, 'descripcion': str, 'cantidad': float,
+                        'unidad_medida': str, 'costo_unitario': float, 'valor_total': float
+                    }
+                )
 
-            # Clean up the data
             base_df = base_df.dropna(subset=['codigo', 'descripcion'])
             base_df['codigo'] = base_df['codigo'].astype(str).str.strip()
             base_df['descripcion'] = base_df['descripcion'].astype(str).str.strip()
-            base_df['grupo'] = base_df['grupo'].astype(str).str.strip()
 
             # if base_df.empty:
             #     return JsonResponse(
@@ -962,3 +985,4 @@ def upload_base_file(request, inventory_name='default'):
 def export_analysis(request, inventory_name='default', format_type='excel'):
     # Placeholder for export functionality
     return JsonResponse({'ok': False, 'error': f'Export to {format_type} not implemented yet.'}, status=501)
+    

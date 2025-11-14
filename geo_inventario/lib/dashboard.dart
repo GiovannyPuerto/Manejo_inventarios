@@ -29,6 +29,7 @@ class _DashboardPageState extends State<DashboardPage>
   List<Map<String, dynamic>> filteredAnalysis = [];
   List<Map<String, dynamic>> movements = [];
   List<Map<String, dynamic>> filteredMovements = [];
+  Map<String, dynamic>? summary;
   bool isLoading = true;
   final int _tabsCount = 3; // Number of tabs
 
@@ -215,6 +216,12 @@ class _DashboardPageState extends State<DashboardPage>
     });
 
     try {
+      // Load summary data
+      final summaryResponse = await http.get(
+        Uri.parse('http://127.0.0.1:8000/api/inventory/summary/'),
+        headers: {'Content-Type': 'application/json'},
+      ).timeout(const Duration(seconds: 30));
+
       // Load analysis data
       final analysisResponse = await http.get(
         Uri.parse('http://127.0.0.1:8000/api/inventory/analysis/'),
@@ -227,21 +234,27 @@ class _DashboardPageState extends State<DashboardPage>
         headers: {'Content-Type': 'application/json'},
       ).timeout(const Duration(seconds: 30));
 
+      print('Summary Response Status: ${summaryResponse.statusCode}');
       print('Analysis Response Status: ${analysisResponse.statusCode}');
       print('Analysis Response Body Length: ${analysisResponse.body.length}');
       print('Movements Response Status: ${movementsResponse.statusCode}');
       print('Movements Response Body Length: ${movementsResponse.body.length}');
 
-      if (analysisResponse.statusCode == 200 &&
+      if (summaryResponse.statusCode == 200 &&
+          analysisResponse.statusCode == 200 &&
           movementsResponse.statusCode == 200) {
+        final Map<String, dynamic> summaryData =
+            json.decode(summaryResponse.body);
         final List<dynamic> analysisData = json.decode(analysisResponse.body);
         final List<dynamic> movementsData = json.decode(movementsResponse.body);
 
+        print('Summary Data: $summaryData');
         print('Analysis Data Count: ${analysisData.length}');
         print('Movements Data Count: ${movementsData.length}');
 
         if (!mounted) return;
         setState(() {
+          summary = summaryData;
           analysis = List<Map<String, dynamic>>.from(analysisData);
           filteredAnalysis = analysis;
           movements = List<Map<String, dynamic>>.from(movementsData);
@@ -273,14 +286,16 @@ class _DashboardPageState extends State<DashboardPage>
         });
 
         print(
-            'Data loaded successfully. Analysis: ${analysis.length}, Movements: ${movements.length}, Products: ${products.length}');
+            'Data loaded successfully. Summary: ${summary != null}, Analysis: ${analysis.length}, Movements: ${movements.length}, Products: ${products.length}');
       } else {
         print(
-            'Error responses: Analysis ${analysisResponse.statusCode}: ${analysisResponse.body}');
+            'Error responses: Summary ${summaryResponse.statusCode}: ${summaryResponse.body}');
+        print(
+            'Analysis ${analysisResponse.statusCode}: ${analysisResponse.body}');
         print(
             'Movements ${movementsResponse.statusCode}: ${movementsResponse.body}');
         throw Exception(
-            'Error al cargar los datos: ${analysisResponse.statusCode} / ${movementsResponse.statusCode}');
+            'Error al cargar los datos: ${summaryResponse.statusCode} / ${analysisResponse.statusCode} / ${movementsResponse.statusCode}');
       }
     } catch (e) {
       print('Error loading data: $e');
@@ -328,7 +343,7 @@ class _DashboardPageState extends State<DashboardPage>
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (products.isEmpty || analysis.isEmpty)
+            if (summary == null || summary!['total_productos'] == 0)
               _buildEmptyState()
             else ...[
               _buildSummaryCards(),
@@ -387,13 +402,12 @@ class _DashboardPageState extends State<DashboardPage>
 
   // Build summary cards
   Widget _buildSummaryCards() {
-    if (products.isEmpty || analysis.isEmpty) {
+    if (summary == null) {
       return const SizedBox.shrink();
     }
 
-    final totalProducts = products.length;
-    final totalValue = analysis.fold<double>(
-        0, (sum, item) => sum + (item['valor_total'] ?? 0));
+    final totalProducts = summary!['total_productos'] ?? 0;
+    final totalValue = summary!['valor_total_inventario'] ?? 0.0;
 
     return Row(
       children: [

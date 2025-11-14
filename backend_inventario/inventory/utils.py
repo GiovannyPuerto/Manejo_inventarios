@@ -16,7 +16,7 @@ CATEGORIA_MAP = {
     '3': 'MANTENIMIENTO',
     '4': 'MATERIAL DE EMPAQUE',
     '5': 'PAPELERIA Y ASEO'
-
+    
 }
 
 medidas_map = {
