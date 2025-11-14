@@ -25,8 +25,20 @@ logger = logging.getLogger(__name__)
 @csrf_exempt
 @require_http_methods(["POST"])
 @transaction.atomic
-def update_inventory(request, inventory_name='default'):
-    #Manejo de error en caso de que el usuario no envie el .xlsx
+def actualizar_inventario(request, inventory_name='default'):
+    """
+    Actualiza el inventario procesando archivos base y de actualización.
+
+    Esta función maneja la carga de archivos Excel para actualizar el inventario.
+    Soporta archivos base (inicialización) y archivos de actualización (movimientos).
+
+    Args:
+        request: Objeto HttpRequest de Django
+        inventory_name: Nombre del inventario (por defecto 'default')
+
+    Returns:
+        JsonResponse: Respuesta JSON con el resultado de la operación
+    """
     try:
         inventory_name = str(inventory_name).strip().lower() or 'default'
 
@@ -109,13 +121,13 @@ def update_inventory(request, inventory_name='default'):
                 update_df = pd.read_excel(
                     io.BytesIO(update_content),
                     header=3,  # Row 4 contains headers (index 3)
-                    usecols=[0, 2, 3, 4, 13, 14, 17, 18, 19, 20, 21],  # A, C, D, E, N, O, R, S, T, U, V
+                    usecols=[0, 2, 3, 4, 10, 13, 14, 17, 18, 19, 20, 21],  # A, C, D, E, K, N, O, R, S, T, U, V
                     names=[
-                        'item', 'desc_item', 'localizacion', 'categoria',
+                        'item', 'desc_item', 'localizacion', 'categoria', 'centro_costo',
                         'fecha', 'documento', 'entradas', 'salidas', 'unitario', 'total', 'cantidad'
                     ],
                     dtype={
-                        'item': str, 'desc_item': str, 'localizacion': str, 'categoria': str,
+                        'item': str, 'desc_item': str, 'localizacion': str, 'categoria': str, 'centro_costo': str,
                         'fecha': str, 'documento': str, 'entradas': float, 'salidas': float,
                         'unitario': float, 'total': float
                     }
@@ -207,13 +219,13 @@ def update_inventory(request, inventory_name='default'):
             # Primero eliminamos registros de inventario para evitar violación de llave foránea
             InventoryRecord.objects.filter(product__inventory_name=inventory_name).delete()
             Product.objects.filter(inventory_name=inventory_name).delete()
-            # procesamos el archivo base
-            base_records_count = _process_base_file(base_df, inventory_name)
+        # procesamos el archivo base
+            base_records_count = _procesar_archivo_base(base_df, inventory_name)
 
         # Procesamos el archivo de actualizacion (solo si hay archivo de actualizacion)
         update_records_count = 0
         if update_df is not None:
-            update_records_count = _process_update_file(batch, update_df, inventory_name)
+            update_records_count = _procesar_archivo_actualizacion(batch, update_df, inventory_name)
 
         total_imported = base_records_count + update_records_count
 
@@ -250,8 +262,17 @@ def update_inventory(request, inventory_name='default'):
         )
 
 
-def _process_base_file(df, inventory_name):
-    #Creamos la base de datos para los productos
+def _procesar_archivo_base(df, inventory_name):
+    """
+    Procesa el archivo base de inventario y crea los productos en la base de datos.
+
+    Args:
+        df: DataFrame de pandas con los datos del archivo base
+        inventory_name: Nombre del inventario
+
+    Returns:
+        int: Número de productos procesados exitosamente
+    """
     products_to_create = []
     processed_codes = set()
     records_processed = 0
@@ -335,24 +356,44 @@ def _process_base_file(df, inventory_name):
     return records_processed
 
 
-def _process_update_file(batch, df, inventory_name):
-    # Creamos la base de datos para movimientos de inventario
+def _procesar_archivo_actualizacion(batch, df, inventory_name):
+    """
+    Procesa el archivo de actualización de inventario y crea los registros de movimientos.
+    Actualiza el stock actual de cada producto usando el último valor de 'cantidad' del archivo.
+
+    Args:
+        batch: Instancia del lote de importación
+        df: DataFrame de pandas con los datos del archivo de actualización
+        inventory_name: Nombre del inventario
+
+    Returns:
+        int: Número de registros procesados exitosamente
+    """
     records_to_create = []
     records_processed = 0
     errors = 0
 
+    # Diccionarios para rastrear el último 'cantidad' y suma de cantidades por producto
+    last_cantidad_per_product = {}
+    sum_quantities_per_product = {}
+
     # Columnas requeridas para el archivo de actualización
-    required_columns = ['item', 'desc_item', 'localizacion', 'categoria', 'fecha', 'documento', 'entradas', 'salidas', 'unitario', 'total']
+    required_columns = ['item', 'desc_item', 'localizacion', 'categoria', 'fecha', 'documento', 'entradas', 'salidas', 'unitario', 'total', 'cantidad']
     if not all(col in df.columns for col in required_columns):
         logger.error(f"Faltan columnas requeridas en el archivo de actualización: {required_columns}")
         return 0
-    
+
     # Limpiamos y validamos los datos del dataframe
     df = df.dropna(subset=['item', 'fecha', 'documento'])
     df['item'] = df['item'].astype(str).str.strip()
 
     # Eliminar ceros a la izquierda de los códigos de producto
     df['item'] = df['item'].str.lstrip('0')
+
+    # Ordenar el dataframe por fecha, documento y centro de costo para procesar en orden cronológico
+    # Esto asegura que cuando hay múltiples movimientos del mismo producto en el mismo día con el mismo documento,
+    # tomemos la última cantidad en orden de procesamiento
+    df = df.sort_values(['fecha', 'documento', 'centro_costo']).reset_index(drop=True)
 
     # Traemos todos los códigos de los productos existentes para reducir consultas en la base de datos
     # Solo productos que ya existen del archivo base
@@ -390,17 +431,17 @@ def _process_update_file(batch, df, inventory_name):
                         print(f"Creado producto faltante: {missing_code}")
                         logger.info(f"Creado producto faltante: {missing_code}")
                 except Exception as e:
-                    logger.error(f"Error creando prventarioducto faltante {missing_code}: {str(e)}")
+                    logger.error(f"Error creando producto faltante {missing_code}: {str(e)}")
                     # Filtrar filas de productos que no se pudieron crear
                     df = df[df['item'] != missing_code]
-    
+
     # Procesamos cada una de las filas
     for idx, row in df.iterrows():
         try:
             codigo = row['item']
             if not codigo:
                 continue
-                
+
             # El producto debe existir (ya sea del base o creado arriba)
             if codigo not in products:
                 logger.warning(f"Producto {codigo} no encontrado en base de datos, omitiendo")
@@ -408,7 +449,11 @@ def _process_update_file(batch, df, inventory_name):
                 continue
 
             product = products[codigo]
-            
+
+            # Actualizar el último 'cantidad' para este producto
+            cantidad = float(row.get('cantidad', 0)) if pd.notna(row.get('cantidad')) else 0
+            last_cantidad_per_product[codigo] = cantidad
+
             # Documento information - usar el documento ya limpiado
             doc_info = str(row.get('documento', ''))
             if doc_info and len(doc_info) >= 2:
@@ -416,16 +461,17 @@ def _process_update_file(batch, df, inventory_name):
                 doc_number = doc_info[2:]  # número restante
             else:
                 doc_type, doc_number = None, None
-            
+
             # Get quantities - usar la columna 'cantidad' como cantidad final después del movimiento
             try:
-                final_quantity = float(row.get('cantidad', 0)) if pd.notna(row.get('cantidad')) else 0
-
                 # Para calcular el movimiento neto, necesitamos el saldo anterior
                 # Pero como no tenemos el saldo anterior aquí, calculamos el movimiento basado en entradas y salidas
                 entradas = float(row.get('entradas', 0)) if pd.notna(row.get('entradas')) else 0
                 salidas = float(row.get('salidas', 0)) if pd.notna(row.get('salidas')) else 0
                 quantity = entradas - salidas
+
+                # Acumular la suma de cantidades para este producto
+                sum_quantities_per_product[codigo] = sum_quantities_per_product.get(codigo, 0) + quantity
 
                 if quantity == 0:
                     logger.info(f"Skipping row {idx}: quantity is 0 (entradas={entradas}, salidas={salidas})")
@@ -445,6 +491,9 @@ def _process_update_file(batch, df, inventory_name):
                     errors += 1
                     continue
 
+                # Centro de costo - columna K, formato SNBLQ004
+                cost_center = str(row.get('centro_costo', '')).strip()
+
                 # Creamos el registro de inventario
                 records_to_create.append(InventoryRecord(
                     batch=batch,
@@ -457,14 +506,15 @@ def _process_update_file(batch, df, inventory_name):
                     unit_cost=unit_cost,
                     total=total,
                     category=map_categoria(str(row.get('categoria', '')).strip()),
-                    final_quantity=final_quantity
+                    cost_center=cost_center,
+                    final_quantity=cantidad
                 ))
 
                 # No actualizamos información del producto desde archivo de actualización
                 # Solo registramos los movimientos
-                
+
                 records_processed += 1
-                
+
                 # INSERTAMOS EN BLOQUES DE 500
                 if len(records_to_create) >= 500:
                     try:
@@ -480,17 +530,17 @@ def _process_update_file(batch, df, inventory_name):
                                 logger.error(f"Error saving individual record: {str(e2)}")
                                 continue
                         records_to_create = []
-                
+
             except (ValueError, TypeError) as e:
                 logger.warning(f"Error en valores numéricos en fila {idx}: {str(e)}")
                 errors += 1
                 continue
-                
+
         except Exception as e:
             logger.error(f"Error inesperado al procesar fila {idx}: {str(e)}")
             errors += 1
             continue
-    
+
     # INSERTAMOS LOS REGISTROS RESTANTES
     if records_to_create:
         try:
@@ -504,7 +554,14 @@ def _process_update_file(batch, df, inventory_name):
                 except Exception as e2:
                     logger.error(f"Error saving final individual record: {str(e2)}")
                     continue
-    
+
+    # Actualizar el stock inicial de los productos usando el último 'cantidad'
+    for codigo, last_cantidad in last_cantidad_per_product.items():
+        sum_qty = sum_quantities_per_product.get(codigo, 0)
+        new_balance = last_cantidad - sum_qty
+        Product.objects.filter(code=codigo, inventory_name=inventory_name).update(initial_balance=new_balance)
+        logger.info(f"Actualizado stock inicial para producto {codigo}: {new_balance} (última cantidad: {last_cantidad}, suma movimientos: {sum_qty})")
+
     logger.info(f"Procesados {records_processed} registros de movimientos ({errors} errores)")
     return records_processed
 
@@ -527,18 +584,8 @@ def get_product_analysis(request):
 
         # ANOTAMOS LOS CAMPOS NECESARIOS
         products = products_query.annotate(
-            # CALCULAR STOCK ACTUAL: SALDO INICIAL + SUMA DE TODOS LOS MOVIMIENTOS (ENTRADAS - SALIDAS)
-            current_stock=F('initial_balance') + Coalesce(
-                Subquery(
-                    InventoryRecord.objects.filter(
-                        product=OuterRef('pk')
-                    ).values('product').annotate(
-                        total_quantity=Sum('quantity')
-                    ).values('total_quantity')[:1],
-                    output_field=DecimalField()
-                ),
-                Decimal('0')
-            ),
+            # STOCK ACTUAL: USAMOS EL SALDO INICIAL QUE YA ESTÁ ACTUALIZADO AL STOCK ACTUAL
+            current_stock=F('initial_balance'),
             # OBTENER EL ÚLTIMO COSTO UNITARIO
             latest_unit_cost=Subquery(
                 InventoryRecord.objects.filter(
@@ -555,7 +602,7 @@ def get_product_analysis(request):
             )
         ).filter(
             # INCLUIMOS SOLO PRODUCTOS CON STOCK ACTUAL > 0
-            Q(current_stock__gt=0)
+            Q(initial_balance__gt=0)
         )
     except Exception as e:
         logger.error(f"Error in product analysis query: {str(e)}", exc_info=True)
@@ -765,15 +812,10 @@ def get_summary(request):
             count=Sum(1)
         ).order_by('-count').filter(warehouse__isnull=False)
 
-        # Calcula el valor total del inventario usando el último costo unitario por producto
+        # Calcula el valor total del inventario usando el stock actual real y último costo unitario por producto
         products_with_value = Product.objects.filter(inventory_name=inventory_name).annotate(
-            # OBTENER LA ÚLTIMA CANTIDAD DEL ARCHIVO DE ACTUALIZACIÓN
-            final_quantity=Subquery(
-                InventoryRecord.objects.filter(
-                    product=OuterRef('pk')
-                ).order_by('-date', '-id').values('final_quantity')[:1],  # Ordenamos por fecha e id para consistencia
-                output_field=DecimalField()
-            ),
+            # STOCK ACTUAL: USAMOS EL SALDO INICIAL QUE YA ESTÁ ACTUALIZADO AL STOCK ACTUAL
+            current_stock=F('initial_balance'),
             # OBTENER EL ÚLTIMO COSTO UNITARIO
             latest_unit_cost=Subquery(
                 InventoryRecord.objects.filter(
@@ -782,12 +824,6 @@ def get_summary(request):
                 output_field=DecimalField()
             )
         ).annotate(
-            # SE CALCULA EL SALDO FINAL USANDO LA ÚLTIMA CANTIDAD DEL ARCHIVO DE ACTUALIZACIÓN
-            final_balance=Case(
-                When(final_quantity__isnull=False, then=F('final_quantity')),
-                default=F('initial_balance'),
-                output_field=DecimalField()
-            ),
             # COSTO PROMEDIO: ÚLTIMO COSTO O COSTO INICIAL
             avg_cost=Case(
                 When(latest_unit_cost__isnull=False, then=F('latest_unit_cost')),
@@ -795,11 +831,11 @@ def get_summary(request):
                 output_field=DecimalField()
             )
         ).filter(
-            # INCLUIMOS SOLO PRODUCTOS CON SALDO FINAL > 0 O SALDO INICIAL > 0
-            Q(final_quantity__gt=0) | Q(initial_balance__gt=0)
+            # INCLUIMOS SOLO PRODUCTOS CON STOCK ACTUAL > 0
+            Q(initial_balance__gt=0)
         )
         total_inventory_value = products_with_value.aggregate(
-            total_value=Sum(F('final_balance') * F('avg_cost'))
+            total_value=Sum(F('current_stock') * F('avg_cost'))
         )['total_value'] or Decimal('0')
 
         movement_stats = InventoryRecord.objects.filter(product__inventory_name=inventory_name).aggregate(
@@ -947,7 +983,7 @@ def upload_base_file(request, inventory_name='default'):
             )
 
             # Process the base file
-            records_processed = _process_base_file(base_df, inventory_name)
+            records_processed = _procesar_archivo_base(base_df, inventory_name)
 
             if records_processed == 0:
                 batch.delete()
@@ -985,4 +1021,3 @@ def upload_base_file(request, inventory_name='default'):
 def export_analysis(request, inventory_name='default', format_type='excel'):
     # Placeholder for export functionality
     return JsonResponse({'ok': False, 'error': f'Export to {format_type} not implemented yet.'}, status=501)
-    

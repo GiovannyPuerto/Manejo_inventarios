@@ -1,10 +1,10 @@
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
-import 'package:geo_inventario/file_platform_web.dart';
 import 'package:http/http.dart' as http;
 
-// Conditional imports for platform-specific file handling
-import 'file_platform_io.dart' if (dart.library.html) 'file_platform_web.dart';
+// Import both platform files
+import 'file_platform_web.dart';
+import 'file_platform_io.dart';
 
 // Abstract class to define the interface for file picking
 abstract class PlatformFilePicker {
@@ -61,7 +61,7 @@ Future<List<int>?> getFileBytes(PlatformFile platformFile) async {
   if (kIsWeb) {
     return getFileBytesWeb(platformFile);
   } else {
-    return getFileBytes(platformFile);
+    return getFileBytesIO(platformFile);
   }
 }
 
@@ -71,6 +71,6 @@ Future<http.MultipartFile> createMultipartFile(
   if (kIsWeb) {
     return createMultipartFileWeb(field, platformFile);
   } else {
-    return createMultipartFile(field, platformFile);
+    return createMultipartFileIO(field, platformFile);
   }
 }

@@ -47,12 +47,14 @@ class InventoryRecord(models.Model):
     total = models.DecimalField(max_digits=20, decimal_places=2)
     category = models.CharField(max_length=128, blank=True)  # Mapped category
     lote = models.CharField(max_length=64, blank=True)  # Batch/lot tracking
+    cost_center = models.CharField(max_length=64, blank=True)  # Centro de costo (SNBLQ004 format)
     final_quantity = models.DecimalField(max_digits=18, decimal_places=3, null=True, blank=True)  # Cantidad final después del movimiento
 
     class Meta:
-        unique_together = ['document_type', 'document_number', 'product', 'batch']  # Prevent duplicate documents
+        unique_together = ['document_type', 'document_number', 'product', 'batch', 'cost_center']  # Prevent duplicate documents per cost center
         indexes = [
             models.Index(fields=['product', 'date']),
             models.Index(fields=['warehouse', 'date']),
             models.Index(fields=['document_type', 'document_number']),
+            models.Index(fields=['cost_center']),
         ]

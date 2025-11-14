@@ -1,16 +1,16 @@
 from django.urls import path
 from .views import (
-    update_inventory, get_batches, get_products, get_records, 
-    get_product_analysis, create_inventory, get_product_history, 
+    actualizar_inventario, get_batches, get_products, get_records,
+    get_product_analysis, create_inventory, get_product_history,
     get_summary, export_analysis, list_inventories,
     upload_base_file
 )
 
 urlpatterns = [
-    path('upload/', update_inventory, name='upload_excel'),
-    path('upload/<str:inventory_name>/', update_inventory, name='upload_excel_with_inventory'),
-    path('update/', update_inventory, name='update_inventory'),
-    path('update/<str:inventory_name>/', update_inventory, name='update_inventory_with_inventory'),
+    path('upload/', actualizar_inventario, name='upload_excel'),
+    path('upload/<str:inventory_name>/', actualizar_inventario, name='upload_excel_with_inventory'),
+    path('update/', actualizar_inventario, name='update_inventory'),
+    path('update/<str:inventory_name>/', actualizar_inventario, name='update_inventory_with_inventory'),
     path('batches/', get_batches, name='get_batches'),
     path('products/', get_products, name='get_products'),
     path('records/', get_records, name='get_records'),

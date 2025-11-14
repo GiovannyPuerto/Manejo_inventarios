@@ -5,14 +5,15 @@ import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'dart:convert';
+import 'dart:io';
 import 'package:data_table_2/data_table_2.dart';
 import 'package:intl/intl.dart';
-import 'dart:html' as html;
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 import 'package:syncfusion_flutter_charts/charts.dart';
 import 'package:geo_inventario/utils/currency_formatter.dart';
+import 'package:path_provider/path_provider.dart';
 
 class DashboardPage extends StatefulWidget {
   const DashboardPage({super.key});
@@ -1643,17 +1644,24 @@ class _DashboardPageState extends State<DashboardPage>
       }
 
       final bytes = excel.encode();
-      final blob = html.Blob([bytes]);
-      final url = html.Url.createObjectUrlFromBlob(blob);
-      final anchor = html.AnchorElement(href: url)
-        ..setAttribute('download', 'analisis_productos.xlsx')
-        ..click();
-      html.Url.revokeObjectUrl(url);
-      // ignore: unused_local_variable
-      final unused = anchor;
+
+      // Cross-platform file saving using path_provider
+      final directory = await getExternalStorageDirectory() ??
+          await getApplicationDocumentsDirectory();
+      final downloadsPath = '${directory.path}/Download';
+      final downloadsDir = Directory(downloadsPath);
+
+      // Create downloads directory if it doesn't exist
+      if (!await downloadsDir.exists()) {
+        await downloadsDir.create(recursive: true);
+      }
+
+      final filePath = '$downloadsPath/analisis_productos.xlsx';
+      final file = File(filePath);
+      await file.writeAsBytes(bytes!);
 
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Archivo Excel descargado')),
+        SnackBar(content: Text('Archivo guardado en: $filePath')),
       );
     } catch (e) {
       ScaffoldMessenger.of(context).showSnackBar(
